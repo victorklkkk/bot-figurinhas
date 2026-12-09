@@ -1,0 +1,24 @@
+{
+  "name": "bot-figurinhas",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bot de WhatsApp que cria figurinhas estáticas, animadas e com som, para vários números num processo só.",
+  "type": "module",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "add": "node src/cli.js add",
+    "list": "node src/cli.js list",
+    "remove": "node src/cli.js remove",
+    "test": "LOG_QUIET=true LOG_DIR=test/.logs SESSIONS_DIR=test/.sessions PID_FILE=test/.bot.pid REPLY_DELAY_MIN_MS=0 REPLY_DELAY_MAX_MS=0 node --test --test-concurrency=1 test/",
+    "logs": "tail -n 80 -f logs/bot.log"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^7.1.1",
+    "pino": "^10.4.0",
+    "qrcode-terminal": "^0.12.0"
+  }
+}

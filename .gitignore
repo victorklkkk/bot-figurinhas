@@ -1,0 +1,30 @@
+# Segredos: a pasta auth É a sessão do WhatsApp (quem tiver ela controla o número)
+.env
+auth/
+auth*/
+# Logs (têm números e IDs de conversas)
+logs/
+test/.logs/
+# Pacote/autor salvos por pessoa (têm números) e trava do bot rodando
+data/
+bot.pid
+.bot.pid
+# Temporários e dependências
+tmp/
+node_modules/
+*.log
+test/.data/
+
+# Backup da sessão antes da migração para sessions/ (é a sessão do WhatsApp!)
+backup-antes-sessoes/
+# Sessões de cada número (auth = controle do número)
+sessions/
+test/.sessions/
+test/.bot.pid
+
+# Backups em geral (podem ter sessão do WhatsApp ou números)
+backup*/
+*.bak
+*.zip
+*.tar
+*.tar.gz
