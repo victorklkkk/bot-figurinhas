@@ -1,4 +1,4 @@
-// Nome do pacote e autor de cada pessoa (!pack Nome | Autor), salvos em data/packs.json para não perder ao reiniciar.
+// Nome do pacote e autor de cada pessoa (!nome Pacote | Autor), salvos em sessions/<nome>/packs.json para não perder ao reiniciar.
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { buildStickerExif } from './exif.js';
@@ -15,7 +15,7 @@ export function cleanPackText(value) {
 }
 
 /**
- * Lê os argumentos de "!pack Nome | Autor".
+ * Lê os argumentos de "!nome Pacote | Autor".
  * Devolve { name, author } (author pode faltar = mantém o atual), { reset: true } ou null (sem argumentos).
  */
 export function parsePackArgs(text) {

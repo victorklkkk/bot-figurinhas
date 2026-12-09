@@ -2,7 +2,7 @@
 import { mkdirSync } from 'node:fs';
 import { rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { generateMessageIDV2, isJidBroadcast, isJidGroup, isJidNewsletter, isJidStatusBroadcast, jidDecode } from '@whiskeysockets/baileys';
+import { generateMessageIDV2, isJidBroadcast, isJidGroup, isJidNewsletter, isJidStatusBroadcast, jidDecode, jidNormalizedUser } from '@whiskeysockets/baileys';
 import { config } from './config.js';
 import { injectExif, isAnimatedWebp } from './exif.js';
 import { sessionLogger } from './logger.js';
@@ -10,6 +10,7 @@ import {
   assertUsableFile, describeAudio, frameMode, MediaFileError, probe, SilentAudioError, stickerToPng, toAnimatedWebp, toStaticWebp, toStickerAudio
 } from './media.js';
 import { PackStore, parsePackArgs } from './packs.js';
+import { MAX_STICKER_BYTES, PackError, PackLibrary } from './stickerpacks.js';
 import { download, getMedia, getQuoted, getText, senderId, unwrap, UserError } from './messages.js';
 import { prepareSoundSticker } from './soundsticker.js';
 
@@ -26,12 +27,16 @@ const COMMANDS = {
   figsom: ['figsom', 'fs', 'sa', 'som', 'figurinhasom'],
   figsomq: ['figsomq', 'fsq', 'saq'],
   toimg: ['toimg', 'img', 'imagem', 'toimage'],
-  pack: ['pack', 'pacote'],
+  nome: ['nome', 'autor'],
+  pack: ['pack', 'pacote', 'pacotes'],
+  salvar: ['salvar'],
   audio: ['audio', 'tirarsom', 'extrairsom'],
   cancel: ['cancelar', 'cancela', 'parar'],
   ping: ['ping']
 };
-const commandOf = (word) => Object.keys(COMMANDS).find((name) => COMMANDS[name].includes(word));
+/** Comandos que só existem com PACK_EDITOR=1 (nos outros celulares são ignorados como desconhecidos). */
+const EDITOR_COMMANDS = new Set(['salvar']);
+const commandOf = (word, editor = false) => Object.keys(COMMANDS).find((name) => COMMANDS[name].includes(word) && (editor || !EDITOR_COMMANDS.has(name)));
 
 /**
  * Lê as opções do comando.
@@ -55,27 +60,69 @@ export function parseOptions(args) {
   return options;
 }
 
-export function menuText() {
+/** Uma linha do menu em colunas: "!fig ....... img/vid sem corte" (o bloco é monoespaçado no WhatsApp). */
+const MENU_COLUMN = 12;
+export function menuLine(command, description, column = MENU_COLUMN) {
+  return `${command} ${'.'.repeat(Math.max(1, column - command.length - 1))} ${description}`;
+}
+
+/** Menu do WhatsApp: sem emoji, seções em maiúsculas, colunas alinhadas (dentro de ``` para ficar monoespaçado). */
+export function menuText({ editor = config.packEditor } = {}) {
   const p = config.prefix;
+  const L = (cmd, desc) => menuLine(`${p}${cmd}`, desc);
+  const lines = [
+    'FIGURINHAS',
+    L('fig', 'img/vid sem corte'),
+    L('figq', 'quadrada (corte)'),
+    L('figsom', 'com som'),
+    L('figsomq', 'com som (corte)'),
+    L('fig 12', 'começa no seg 12'),
+    'PACOTES',
+    L('pack', 'lista pacotes'),
+    L('pack nome', 'envia pacote'),
+    ...(editor ? [L('salvar', 'fig -> pacote')] : []),
+    'UTIL',
+    L('toimg', 'fig -> imagem'),
+    L('audio', 'fig som -> áudio'),
+    L('nome', 'nome/autor'),
+    L('cancelar', 'cancela pedido'),
+    L('ping', 'status')
+  ];
   return [
-    '*Bot de Figurinhas*',
-    '',
-    'Mande a mídia com o comando na legenda *ou* responda (marque) uma mídia com o comando.',
-    '',
-    `*${p}fig*: foto, GIF ou vídeo vira figurinha inteira, sem cortar (sobras transparentes).`,
-    `*${p}figq*: figurinha quadrada, cortada no centro.`,
-    `*${p}figsom*: vídeo com som vira figurinha *com som* (toca quando tocam nela), sem cortar.`,
-    `*${p}figsomq*: figurinha com som, cortada em quadrado.`,
-    `   • Numa foto/figurinha, o bot pede um áudio depois (ou o contrário: áudio primeiro, imagem depois).`,
-    `   • *${p}figsom 12* começa no segundo 12 · *${p}figsom 1:05* começa em 1min05.`,
-    `*${p}toimg*: responda uma figurinha para receber ela como imagem.`,
-    `*${p}pack Nome | Autor*: muda o pacote e o autor das suas próximas figurinhas (*${p}pack* mostra o atual, *${p}pack padrão* volta ao original).`,
-    `*${p}audio*: responda uma figurinha com som para receber só o áudio.`,
-    `*${p}cancelar*: cancela um pedido que está esperando foto ou áudio.`,
-    '',
-    '*Dica:* vídeo quadrado (1:1) não ganha borda nem é cortado; vídeo curto fica com qualidade máxima.',
-    `Animada: até ${config.stickerMaxSeconds}s. Com som: até ${config.soundMaxSeconds}s.`
+    `\`\`\`${lines.join('\n')}\`\`\``,
+    `Mande a mídia com o comando na legenda ou responda uma mídia. Animada: até ${config.stickerMaxSeconds}s. Com som: até ${config.soundMaxSeconds}s.`,
+    `Nome/autor: *${p}nome Pacote | Autor* (*${p}nome padrão* volta ao original).`
   ].join('\n');
+}
+
+/** Lista do !pack, no mesmo estilo do menu. */
+export function packListText(pacotes) {
+  const p = config.prefix;
+  const names = pacotes.map((x) => (x.nome.length > 22 ? `${x.nome.slice(0, 21)}…` : x.nome));
+  const column = Math.max(MENU_COLUMN, ...names.map((n) => n.length + 2));
+  const lines = [
+    'PACOTES',
+    ...pacotes.map((x, i) => menuLine(names[i], `${x.quantidade} fig${x.quantidade === 1 ? '' : 's'}`, column)),
+    menuLine(`${p}pack nome`, 'envia pacote', column)
+  ];
+  return `\`\`\`${lines.join('\n')}\`\`\``;
+}
+
+/** Abaixo disto (fração da duração enviada) o bot avisa no chat que a figurinha ficou curta. */
+export const SHORT_RESULT_RATIO = 0.7;
+const secs = (n) => `${(Math.round(n * 10) / 10).toString().replace('.', ',')}s`;
+
+/**
+ * Aviso quando a figurinha ficou com menos de 70% do que foi enviado (ou null).
+ * sent = duração enviada (a partir do início escolhido); final = duração da figurinha; cap = máximo permitido.
+ */
+export function durationNotice(sent, final, cap) {
+  if (!sent || !final || final >= sent * SHORT_RESULT_RATIO) return null;
+  const shortened = final < Math.min(sent, cap) - 0.05;
+  if (shortened) {
+    return `A figurinha ficou com ${secs(final)} de ${secs(sent)} enviados: o vídeo é detalhado demais para caber no limite de peso do WhatsApp, mesmo com qualidade menor. Para ficar mais longa, mande o vídeo já cortado (quadrado e mais curto) ou escolha um trecho com menos movimento.`;
+  }
+  return `A figurinha ficou com ${secs(final)} de ${secs(sent)} enviados: o máximo é ${secs(cap)}. Para pegar outro trecho, use o comando com o segundo de início (ex.: *${config.prefix}fig 12*).`;
 }
 
 /** Espera aleatória entre min e max (ms). */
@@ -97,7 +144,12 @@ export class StickerBot {
     tmpDir = path.join(config.sessionsDir, name, 'tmp'),
     maxJobsPerMinute = config.maxJobsPerMinute,
     replyDelay = [config.replyDelayMinMs, config.replyDelayMaxMs],
-    logger = sessionLogger(name)
+    logger = sessionLogger(name),
+    packEditor = config.packEditor,
+    packLibrary = null,
+    packDelay = [config.packDelayMinMs, config.packDelayMaxMs],
+    packCooldownMs = config.packCooldownSeconds * 1000,
+    packMax = config.packMaxStickers
   } = {}) {
     this.name = name;
     this.tmpDir = tmpDir;
@@ -116,8 +168,20 @@ export class StickerBot {
     this.log = logger.log;
     this.logError = logger.logError;
     this.detail = logger.detail;
-    // Pacote e autor (!pack). Sem !pack, vale PACK_NAME / PACK_AUTHOR do .env.
+    // Nome do pacote e autor das figurinhas que o bot faz (!nome). Sem !nome, vale PACK_NAME / PACK_AUTHOR do .env.
     this.packs = new PackStore({ file: packFile, defaults: { packName: config.packName, packAuthor: config.packAuthor } });
+    // Pacotes prontos (!pack) e o !salvar do editor.
+    this.packEditor = packEditor;
+    this.library = packLibrary || new PackLibrary({
+      baseUrl: config.packsUrl, cacheDir: config.packsCacheDir, localDir: config.packsDir, editor: packEditor,
+      ttlMs: config.packsCacheMs, onWarn: (line) => this.log(line)
+    });
+    this.packDelay = packDelay;
+    this.packCooldownMs = packCooldownMs;
+    this.packMax = packMax;
+    this.packSending = new Map(); // pessoa -> nome do pacote que está sendo enviado
+    this.packCooldown = new Map(); // "pessoa|pacote" -> horário do pedido
+    this.packTask = null; // envio em andamento (os testes esperam por ele)
   }
 
   attach(sock) {
@@ -176,8 +240,8 @@ export class StickerBot {
     return id;
   }
 
-  async send(jid, content, options = {}) {
-    await this.pause();
+  async send(jid, content, options = {}, { pause = true } = {}) {
+    if (pause) await this.pause();
     const messageId = this.newMessageId();
     const sent = await this.sock.sendMessage(jid, content, { ...options, messageId });
     this.remember(sent?.key?.id || messageId, sent?.message);
@@ -220,10 +284,10 @@ export class StickerBot {
     if (text.startsWith(config.prefix)) {
       const body = text.slice(config.prefix.length).trim();
       const [word = '', ...args] = body.split(/\s+/);
-      const command = commandOf(word.toLowerCase());
+      const command = commandOf(word.toLowerCase(), this.packEditor);
       if (!command) return;
       this.log(`${config.prefix}${command}`);
-      const rawArgs = body.slice(word.length).trim(); // texto inteiro depois do comando (para o !pack)
+      const rawArgs = body.slice(word.length).trim(); // texto inteiro depois do comando (!nome, !pack, !salvar)
       await this.runCommand(command, msg, args, pendingKey, rawArgs);
       return;
     }
@@ -259,8 +323,12 @@ export class StickerBot {
           return this.reply(msg, `Isso não é uma figurinha. Marque uma figurinha com *${config.prefix}toimg*.`);
         }
         return this.enqueue(msg, () => this.makeImage(msg, media), command);
+      case 'nome':
+        return this.setName(msg, rawArgs);
       case 'pack':
-        return this.setPack(msg, rawArgs);
+        return this.packCommand(msg, rawArgs);
+      case 'salvar':
+        return this.saveSticker(msg, media, rawArgs);
       case 'audio':
         if (media?.kind !== 'soundSticker' || !media.audioNode) {
           return this.reply(msg, `Responda uma *figurinha com som* com *${config.prefix}audio*.`);
@@ -293,19 +361,19 @@ export class StickerBot {
     return this.reply(msg, `${what}! Agora mande (ou responda) o *áudio* (mensagem de voz ou arquivo de áudio). Você tem ${config.pendingTimeoutSeconds}s. (${p}cancelar para desistir)`);
   }
 
-  setPack(msg, rawArgs) {
+  setName(msg, rawArgs) {
     const p = config.prefix;
     const user = senderId(msg);
     const parsed = parsePackArgs(rawArgs);
     if (!parsed) {
       const { packName, packAuthor } = this.packs.get(user);
-      return this.reply(msg, `Pacote atual: *${packName}* · Autor: *${packAuthor || '(vazio)'}*\nPara mudar: *${p}pack Nome | Autor*`);
+      return this.reply(msg, `Pacote atual: *${packName}* · Autor: *${packAuthor || '(vazio)'}*\nPara mudar: *${p}nome Pacote | Autor*`);
     }
     if (parsed.reset) {
       const { packName, packAuthor } = this.packs.reset(user);
       return this.reply(msg, `Voltei ao padrão: pacote *${packName}* · autor *${packAuthor}*.`);
     }
-    if (!parsed.name) return this.reply(msg, `Escreva o nome do pacote. Ex.: *${p}pack Meu pacote | Eu*`);
+    if (!parsed.name) return this.reply(msg, `Escreva o nome do pacote. Ex.: *${p}nome Meu pacote | Eu*`);
     const { packName, packAuthor } = this.packs.set(user, parsed);
     return this.reply(msg, `Pronto! Suas próximas figurinhas: pacote *${packName}* · autor *${packAuthor || '(vazio)'}*.`);
   }
@@ -352,7 +420,20 @@ export class StickerBot {
     if (wait > 0 && !msg.key.fromMe) return this.reply(msg, `Espere ${Math.ceil(wait / 1000)}s para o próximo pedido.`);
     if (this.queue.length >= config.maxQueue) return this.reply(msg, 'Estou com muitos pedidos agora. Tente daqui a pouco.');
 
-    // Trava 3 (disjuntor): se algo der errado e virar loop, ou se for muita coisa de uma vez, para por 1 minuto.
+    if (await this.breakerBlocks(msg)) return undefined;
+
+    this.busyUsers.add(user);
+    this.queue.push({ msg, task, user, label });
+    await this.react(msg, '⏳');
+    this.pump();
+    return undefined;
+  }
+
+  /**
+   * Trava 3 (disjuntor): se algo der errado e virar loop, ou se for muita coisa de uma vez, para por 1 minuto.
+   * Devolve true se o pedido deve ser ignorado; senão conta o pedido.
+   */
+  async breakerBlocks(msg) {
     const now = Date.now();
     this.jobTimes = this.jobTimes.filter((t) => now - t < 60_000);
     if (this.jobTimes.length >= this.maxJobsPerMinute) {
@@ -362,15 +443,110 @@ export class StickerBot {
         // Só no seu chat "Você" (sem risco de ban): uma reação 🛑 para você saber por que não saiu.
         if (msg.key.fromMe && this.isSelfChat(msg.key.remoteJid)) await this.react(msg, '🛑');
       }
-      return undefined;
+      return true;
     }
     this.jobTimes.push(now);
+    return false;
+  }
 
-    this.busyUsers.add(user);
-    this.queue.push({ msg, task, user, label });
-    await this.react(msg, '⏳');
-    this.pump();
+  // ---------- pacotes prontos (!pack) ----------
+
+  async packCommand(msg, rawArgs) {
+    const p = config.prefix;
+    const user = senderId(msg);
+    const query = String(rawArgs || '').trim();
+    try {
+      if (!query) {
+        const list = (await this.library.getIndex()).pacotes.filter((x) => x.quantidade > 0);
+        if (!list.length) return this.reply(msg, 'Ainda não tem nenhum pacote. Volte mais tarde.');
+        return this.reply(msg, packListText(list));
+      }
+      if (this.packSending.has(user)) {
+        return this.reply(msg, `Ainda estou mandando o pacote *${this.packSending.get(user)}*. Espere terminar para pedir outro.`);
+      }
+      const pack = await this.library.find(query);
+      if (!pack || !pack.quantidade) return this.reply(msg, `Não achei o pacote "${query.slice(0, 40)}". Mande *${p}pack* para ver a lista.`);
+      const key = `${user}|${pack.id}`;
+      const wait = this.packCooldownMs - (Date.now() - (this.packCooldown.get(key) || 0));
+      if (wait > 0) {
+        const left = wait >= 60_000 ? `${Math.ceil(wait / 60_000)} min` : `${Math.ceil(wait / 1000)}s`;
+        return this.reply(msg, `Você pediu o pacote *${pack.nome}* há pouco. Espere ${left} para pedir de novo.`);
+      }
+      if (await this.breakerBlocks(msg)) return undefined;
+      this.packSending.set(user, pack.nome);
+      this.packCooldown.set(key, Date.now());
+      // Em segundo plano: o envio leva até ~1 min e não pode segurar os outros comandos.
+      this.packTask = this.sendPack(msg, pack, user).finally(() => {
+        this.packSending.delete(user);
+        this.packTask = null;
+      });
+      return undefined;
+    } catch (err) {
+      if (err instanceof PackError) return this.reply(msg, err.message);
+      this.logError(`${p}pack · erro`, err);
+      return this.reply(msg, 'Deu erro ao buscar os pacotes. Tente de novo daqui a pouco.');
+    }
+  }
+
+  /** Manda as figurinhas uma por uma, com 2 a 4s aleatórios entre cada (anti-ban), no máximo 15. */
+  async sendPack(msg, pack, user) {
+    const jid = msg.key.remoteJid;
+    const started = Date.now();
+    try {
+      const items = await this.library.stickers(pack, this.packMax);
+      if (!items.length) return this.reply(msg, 'Não consegui baixar as figurinhas desse pacote. Tente de novo mais tarde.');
+      const extra = pack.quantidade > items.length ? ` (de ${pack.quantidade}; mando as ${items.length} primeiras)` : '';
+      await this.reply(msg, `Mandando ${items.length} figurinha${items.length === 1 ? '' : 's'} do pacote *${pack.nome}*${extra}.`);
+      const exif = this.packs.exif(user); // com o nome/autor do !nome de quem pediu
+      for (const item of items) {
+        const [min, max] = this.packDelay;
+        if (max) await sleep(randomDelay(min, max));
+        const sticker = injectExif(item.buffer, exif);
+        await this.send(jid, { sticker, isAnimated: isAnimatedWebp(sticker) }, {}, { pause: false });
+      }
+      this.log(`${config.prefix}pack ${pack.id} · ${items.length} figurinhas em ${((Date.now() - started) / 1000).toFixed(1)}s`);
+    } catch (err) {
+      this.logError(`${config.prefix}pack ${pack.id} · erro`, err);
+      await this.reply(msg, err instanceof PackError ? err.message : 'Deu erro ao mandar o pacote. Tente de novo daqui a pouco.');
+    }
     return undefined;
+  }
+
+  /** !salvar nome (respondendo uma figurinha): só com PACK_EDITOR=1. Grava em packs/ e atualiza o index.json. */
+  async saveSticker(msg, media, rawArgs) {
+    const p = config.prefix;
+    if (!this.packEditor) return undefined;
+    if (!String(rawArgs || '').trim()) return this.reply(msg, `Escreva o nome do pacote. Ex.: responda uma figurinha com *${p}salvar memes*`);
+    if (media?.kind !== 'sticker' && media?.kind !== 'soundSticker') {
+      return this.reply(msg, `Responda uma *figurinha* com *${p}salvar nome-do-pacote*.`);
+    }
+    try {
+      if (media.bytes && media.bytes > MAX_STICKER_BYTES) throw new PackError('Essa figurinha passa de 1 MB.');
+      const buffer = await this.downloadMedia(media, MAX_STICKER_BYTES);
+      if (!buffer?.length) throw new PackError('Não consegui baixar a figurinha. Ela pode ter expirado: mande de novo.');
+      const r = this.library.save(rawArgs, buffer);
+      if (r.duplicate) return this.reply(msg, `Essa figurinha já está no pacote *${r.pack.nome}*.`);
+      this.log(`${p}salvar ${r.pack.id} · ${r.pack.quantidade} figurinhas`);
+      const over = r.pack.quantidade > this.packMax ? ` O ${p}pack manda só as ${this.packMax} primeiras.` : '';
+      return this.reply(msg, `Salva no pacote *${r.pack.nome}*${r.created ? ' (novo)' : ''}: ${r.pack.quantidade} figurinha${r.pack.quantidade === 1 ? '' : 's'}.${over}\nPara os amigos receberem: rode o publicar-packs.sh no Termux.`);
+    } catch (err) {
+      if (err instanceof PackError || err instanceof UserError) return this.reply(msg, err.message);
+      this.logError(`${p}salvar · erro`, err);
+      return this.reply(msg, 'Deu erro ao salvar a figurinha (o detalhe ficou em logs/bot.log).');
+    }
+  }
+
+  /** Baixa a mídia do WhatsApp (separado para os testes trocarem por um arquivo local). */
+  downloadMedia(media, maxBytes) {
+    return download(media.node, media.downloadType, maxBytes);
+  }
+
+  /** Aviso no chat "Você" do dono (usado pelo aviso de atualização). true se a mensagem saiu. */
+  async notifyOwner(text) {
+    const id = this.sock?.user?.id;
+    if (!id) return false;
+    await this.send(jidNormalizedUser(id), { text });
+    return true;
   }
 
   async pump() {
@@ -439,6 +615,7 @@ export class StickerBot {
       const input = await this.fetch(media, dir, 'entrada');
       let webp;
       let animated = false;
+      let notice = null;
 
       this.detail(`${mode === 'crop' ? 'figq' : 'fig'}: ${media.kind}, ${(input.buffer.length / 1024).toFixed(0)} KB`);
       if (media.kind === 'sticker' || media.kind === 'soundSticker') {
@@ -451,12 +628,18 @@ export class StickerBot {
         this.detail(`${info.width}x${info.height} ${info.duration.toFixed(1)}s, enquadramento: ${MODE_NAMES[mode]}`);
         animated = media.kind === 'video' || (media.kind !== 'image' && isAnimatedWebp(input.buffer));
         if (animated) {
-          const seconds = Math.min(config.stickerMaxSeconds, Math.max(0.5, (info.duration || config.stickerMaxSeconds) - start));
+          const sent = info.duration ? Math.max(0, info.duration - start) : 0;
+          const seconds = Math.min(config.stickerMaxSeconds, Math.max(0.5, sent || config.stickerMaxSeconds));
           const out = await toAnimatedWebp(input.file, path.join(dir, 'fig.webp'), {
-            mode, start, seconds, minSeconds: Math.min(1, seconds), maxBytes: config.stickerMaxBytes - EXIF_MARGIN,
+            mode, start, seconds, minSeconds: Math.min(1, seconds),
+            maxBytes: Math.min(config.stickerTargetBytes, config.stickerMaxBytes - EXIF_MARGIN),
+            // Denoise só em vídeo: em figurinha/imagem animada ele apagaria a transparência.
+            denoise: media.kind === 'video',
             log: (line) => this.detail(line)
           });
           webp = out.buffer;
+          notice = durationNotice(sent, out.seconds, config.stickerMaxSeconds);
+          this.detail(`final: ${out.seconds.toFixed(1)}s de ${sent.toFixed(1)}s, ${out.fps} fps, q${out.quality}, ${out.attempts} conversões`);
         } else {
           webp = (await toStaticWebp(input.file, path.join(dir, 'fig.webp'), { mode, maxBytes: config.stickerMaxBytes - EXIF_MARGIN, log: (line) => this.detail(line) })).buffer;
         }
@@ -464,6 +647,7 @@ export class StickerBot {
 
       const sticker = injectExif(webp, this.packs.exif(senderId(msg)));
       await this.send(msg.key.remoteJid, { sticker, isAnimated: animated }, { quoted: msg });
+      if (notice) await this.reply(msg, notice);
     } finally {
       // Só depois de enviar (ou de dar erro) a pasta do pedido é apagada.
       await rm(dir, { recursive: true, force: true });
@@ -547,6 +731,7 @@ export class StickerBot {
 
       let webp;
       let animated;
+      let notice = null;
       const isAnimatedSource = visual.kind === 'video' || ((visual.kind === 'sticker' || visual.kind === 'soundSticker') && isAnimatedWebp(vis.buffer));
 
       if (isSticker && vis.buffer.length <= budget) {
@@ -555,8 +740,12 @@ export class StickerBot {
       } else if (isAnimatedSource) {
         const out = await toAnimatedWebp(vis.file, path.join(dir, 'fig.webp'), {
           mode, start: videoStart, seconds, minSeconds: Math.min(2, seconds), maxBytes: budget,
+          denoise: visual.kind === 'video',
           log: (line) => this.detail(line)
         });
+        if (visual.kind === 'video' && visInfo.duration) {
+          notice = durationNotice(Math.max(0, visInfo.duration - videoStart), out.seconds, config.soundMaxSeconds);
+        }
         webp = out.buffer;
         animated = true;
         // Se precisou encurtar o vídeo para caber, corta o som junto para ficarem iguais.
@@ -571,6 +760,7 @@ export class StickerBot {
       const sticker = injectExif(webp, this.packs.exif(senderId(msg)));
       this.detail(`figurinha ${(sticker.length / 1024).toFixed(0)} KB + áudio ${(ogg.buffer.length / 1024).toFixed(0)} KB (${ogg.seconds}s)`);
       await this.sendSoundSticker(msg, { webp: sticker, animated, ogg: ogg.buffer, seconds: ogg.seconds });
+      if (notice) await this.reply(msg, notice);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

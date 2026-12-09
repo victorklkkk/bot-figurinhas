@@ -20,7 +20,10 @@ com o comando. Sem mídia, o bot responde: *"Mande ou marque uma imagem/vídeo c
 | `!figsomq` | Figurinha com som, cortada em quadrado. |
 | `!figsom 12` / `!figsom 1:05` | Começa no segundo 12 / em 1min05 do vídeo (vale para `!fig`, `!figq` e `!figsomq` também). |
 | `!toimg` | Responda uma figurinha para receber ela como imagem (PNG). Animada: manda o primeiro quadro. |
-| `!pack Nome \| Autor` | Muda o pacote e o autor das **suas** próximas figurinhas (fica salvo em `sessions/<nome>/packs.json`). `!pack` mostra o atual, `!pack padrão` volta ao do `.env`. |
+| `!nome Pacote \| Autor` | Muda o nome do pacote e o autor das **suas** próximas figurinhas (fica salvo em `sessions/<nome>/packs.json`). `!nome` mostra o atual, `!nome padrão` volta ao do `.env`. |
+| `!pack` | Lista os **pacotes prontos** (nome e quantidade). |
+| `!pack nome` | Manda as figurinhas do pacote, uma por uma (2–4 s entre cada, no máximo 15). Um pacote por vez; o mesmo pacote só de novo depois de 2 min. |
+| `!salvar nome` | **Só com `PACK_EDITOR=1`.** Respondendo uma figurinha: guarda em `packs/<nome>/` e atualiza o `packs/index.json`. |
 | `!audio` | Responda uma figurinha com som para receber só o áudio. |
 | `!cancelar` · `!ping` | Cancela pedido pendente · teste. |
 
@@ -36,19 +39,65 @@ A palavra `corta` depois de `!fig`/`!figsom` continua funcionando (é o mesmo qu
 
 **Qualidade**
 - Estática: `libwebp -q:v 90` (só desce se passar de 500 KB, o que é raríssimo).
-- Animada: começa em **15 fps / q75**, loop infinito, até **10 s**. Se passar do limite (500 KB na comum,
-  950 KB somando figurinha e áudio na com som), reduz nesta ordem:
-  1. quadros por segundo: 15 → 12 → 10;
-  2. qualidade: 70 → 60 → 50 (nunca menos que 50);
-  3. só em último caso **encurta o vídeo**, só o necessário para caber (mantendo 10 fps / q50).
-- Se a primeira tentativa já passar de 3x o limite, o bot pula direto para 10 fps / q50 (nenhum degrau do meio
-  caberia). O log mostra cada tentativa.
+- Animada: começa em **15 fps / q75**, loop infinito, até **10 s**, sempre tentando manter o vídeo inteiro.
+  O alvo da comum é **490 KB** (`STICKER_TARGET_KB`; o limite é 500 KB) e o da com som é 950 KB somando figurinha
+  e áudio. Se não couber:
+  1. desce a escada com a duração inteira: 12 fps/q70 → 10/q60 → 10/q50 → 8/q50 → **8 fps/q35**, com
+     **denoise leve** (`hqdn3d`) a partir do 2º degrau. O tamanho do 1º degrau já diz qual degrau deve caber,
+     então o bot pula direto para ele;
+  2. só se nem 8 fps / q35 couber, **encurta** com **busca binária** pela **maior duração que cabe**;
+  3. no máximo **8 conversões** ffmpeg por figurinha.
+- Se a figurinha final ficar com **menos de 70% da duração enviada**, o bot avisa no chat (e diz por quê:
+  vídeo pesado demais ou acima do máximo de 10 s).
+- O denoise só é usado em vídeo: em figurinha/imagem animada ele apagaria a transparência.
 - Compressão: `-compression_level 5` (`WEBP_COMPRESSION_LEVEL`). O 6 deixa o arquivo só ~1% menor, mas no celular
   é ~25x mais lento (minutos por figurinha).
-- Toda figurinha leva o **EXIF** com nome do pacote e autor (os do `!pack` ou `PACK_NAME`/`PACK_AUTHOR`).
+- Toda figurinha leva o **EXIF** com nome do pacote e autor (os do `!nome` ou `PACK_NAME`/`PACK_AUTHOR`).
 
 **Melhor resultado:** corte o vídeo antes de mandar, **quadrado (1:1) e curto**. Vídeo muito detalhado
 (muita coisa mudando em todo quadro) pesa mais e pode ser encurtado para caber em 500 KB.
+
+## Pacotes prontos (`!pack`)
+
+Os pacotes ficam no próprio repositório, em `packs/`:
+
+```
+packs/
+  index.json            lista: id, nome, descrição, quantidade e arquivos de cada pacote
+  memes/
+    3f9a1c0b2d4e5f67.webp   (o nome é o hash do conteúdo: um arquivo nunca muda)
+```
+
+O bot busca o `index.json` e as figurinhas em `raw.githubusercontent.com/victorklkkk/bot-figurinhas/main/packs/`
+(`PACKS_URL`), com cache em `data/packs-cache/`. A lista é revalidada a cada 1 h; sem internet, vale o cache.
+Assim **pacotes novos chegam nos amigos sem atualizar o bot**. Tudo que vem da internet é conferido: nomes de
+arquivo sem `../`, WebP válido, 512x512 e no máximo 1 MB por figurinha. Ao enviar, cada figurinha ganha o
+nome/autor do `!nome` de quem pediu.
+
+**Criar pacotes (só no celular do dono do repositório):**
+1. No `.env`: `PACK_EDITOR=1` (o instalador nunca ativa isso; nos amigos fica desligado e o `!salvar` nem aparece).
+2. No WhatsApp, responda uma figurinha com `!salvar memes` (ou `!salvar Memes Engraçados | descrição` ao criar).
+   O bot tira os metadados da figurinha (nome do pacote/autor originais) antes de salvar.
+3. Com `PACK_EDITOR=1`, o `!pack` lê a pasta local: dá para conferir antes de publicar.
+4. Publique: `bash ~/bot-figurinhas/publicar-packs.sh`. Ele mostra o que vai subir, confere o `index.json` e as
+   figurinhas, só aceita arquivos dentro de `packs/` e pede confirmação antes do commit e do push.
+
+**O repositório é público:** tudo que você salvar fica visível no GitHub. Evite figurinhas com rosto ou dados de
+outras pessoas, ou com direitos autorais.
+
+## Aviso de atualização
+
+Ao ligar (30 s depois, para dar tempo de conectar) e a cada 6 h (`UPDATE_CHECK_HOURS`), o bot faz um `git fetch`
+silencioso e compara com o `main` do GitHub. Se houver versão nova, manda **uma** mensagem no chat "Você" do dono:
+*"Atualização disponível. Abra o Termux, digite bot e escolha [6]."* (no máximo um aviso por versão, controlado em
+`data/update.json`). O aviso vai só para a sessão dona: `UPDATE_NOTIFY_SESSION`, ou a única sessão, ou
+`LEGACY_SESSION_NAME` se houver várias. Celular à frente do GitHub (commits não publicados) não conta como
+atualização. O painel mostra **ATUALIZAÇÃO DISPONÍVEL** no topo.
+
+A opção **[6]** do painel desliga o bot, faz `git pull` e `npm install`, confere a versão nova e religa. Se
+qualquer passo falhar (inclusive o bot não ficar de pé), ela **volta sozinha para a versão anterior**
+(`git reset --hard` para o commit antigo + `npm install`) e religa. Com `PACK_EDITOR=1` e figurinhas ainda não
+publicadas, ela não atualiza (o `reset` apagaria as figurinhas).
 
 ## Vários números num processo só
 
@@ -59,7 +108,7 @@ processo por número). Cada número é uma **sessão**, com tudo separado:
 sessions/
   victor/
     auth/          chaves do WhatsApp deste número (quem tiver esta pasta controla o número!)
-    packs.json     pacote/autor do !pack
+    packs.json     pacote/autor do !nome
     tmp/           arquivos de cada pedido (apagados logo depois do envio)
     session.json   número e data de criação
     status.json    conectada / caída / desconectada (usado pelo npm run list)
@@ -242,7 +291,11 @@ src/bigtext.js      código de pareamento em letras grandes
 src/lock.js         trava bot.pid (um bot por vez) e espera da reconexão
 src/bot.js          comandos (só chat "Você" do dono), fila, atraso anti-ban, figurinha comum, com som e !toimg
 src/limiter.js      no máximo 1 ffmpeg por vez no processo inteiro
-src/packs.js        !pack: pacote/autor, salvo em sessions/<nome>/packs.json
+src/packs.js        !nome: pacote/autor, salvo em sessions/<nome>/packs.json
+src/stickerpacks.js !pack (pacotes prontos do GitHub com cache) e !salvar (editor)
+src/updates.js      aviso de atualização (git fetch ao ligar e a cada 6 h, 1 aviso por versão)
+publicar-packs.sh   publica a pasta packs/ no GitHub (mostra o que vai subir e pede confirmação)
+packs/              pacotes prontos: index.json + <pacote>/<hash>.webp
 src/soundsticker.js formato da figurinha com som (sidecar, mediaDomainInfo, envelope)
 src/media.js        ffmpeg: WebP 512x512 com escada de qualidade, áudio OGG Opus mono 48 kHz
 src/exif.js         nome do pacote/autor dentro do WebP

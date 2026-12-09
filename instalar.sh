@@ -57,7 +57,7 @@ main() {
       exec 3<&-
       echo
       info "${N}Nome das suas figurinhas${R} (aparece quando alguém toca nelas)."
-      info "${F}Aperte Enter para usar o padrão. Dá para mudar depois no WhatsApp com !pack${R}"
+      info "${F}Aperte Enter para usar o padrão. Dá para mudar depois no WhatsApp com !nome${R}"
       printf '      Nome do pacote [%s]: ' "$padrao_p"; read -r pacote </dev/tty || pacote=
       printf '      Nome do autor  [%s]: ' "$padrao_a"; read -r autor </dev/tty || autor=
     fi

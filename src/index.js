@@ -3,10 +3,11 @@
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import pino from 'pino';
-import { config } from './config.js';
+import { config, ROOT } from './config.js';
 import { acquireLock, releaseLock } from './lock.js';
 import { LOG_FILE, log, logError } from './logger.js';
 import { migrateLegacy, SessionManager } from './sessions.js';
+import { pickNotifySession, UpdateWatcher } from './updates.js';
 
 // Só um bot por vez (trava global): dois processos com as mesmas sessões derrubam um ao outro (erro 440).
 const lock = acquireLock(config.pidFile);
@@ -69,5 +70,24 @@ try {
 }
 log(`Só respondo no chat "Você" de cada número. Mande ${config.prefix}menu lá.`);
 sync();
+
+// Aviso de atualização: confere o GitHub 30 s depois de ligar (dá tempo de conectar) e a cada 6 h.
+// A mensagem vai só para a sessão dona (nunca para amigos pareados neste celular).
+if (config.updateCheck) {
+  const watcher = new UpdateWatcher({
+    root: ROOT,
+    stateFile: path.join(config.dataDir, 'update.json'),
+    branch: config.updateBranch,
+    intervalMs: config.updateCheckMs,
+    log,
+    notify: async (text) => {
+      const name = pickNotifySession([...manager.sessions.keys()], { configured: config.updateNotifySession, legacy: config.legacySessionName });
+      const session = name ? manager.sessions.get(name) : null;
+      if (session?.state !== 'conectada') return false;
+      return session.bot.notifyOwner(text);
+    }
+  });
+  watcher.start();
+}
 // Mantém o processo vivo mesmo sem nenhuma sessão aberta (esperando um "npm run add").
 setInterval(() => {}, 1 << 30);

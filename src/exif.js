@@ -89,3 +89,40 @@ export function isAnimatedWebp(webp) {
     return false;
   }
 }
+
+/** true se o buffer é um WebP bem formado (RIFF/WEBP com chunks inteiros). */
+export function isValidWebp(webp) {
+  try {
+    return readChunks(Buffer.from(webp)).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** Largura e altura da tela do WebP (VP8X) ou do quadro (VP8/VP8L). */
+export function webpDimensions(webp) {
+  const chunks = readChunks(Buffer.from(webp));
+  const vp8x = chunks.find((c) => c.type === 'VP8X');
+  if (vp8x && vp8x.data.length >= 10) {
+    return { width: vp8x.data.readUIntLE(4, 3) + 1, height: vp8x.data.readUIntLE(7, 3) + 1 };
+  }
+  return frameSize(chunks);
+}
+
+/**
+ * Tira os metadados (EXIF e XMP) do WebP: nome do pacote/autor de quem criou a figurinha, app usado etc.
+ * Usado pelo !salvar antes de guardar no repositório público. A imagem não muda.
+ */
+export function stripWebpMetadata(webp) {
+  const chunks = readChunks(Buffer.from(webp)).filter((c) => c.type !== 'EXIF' && c.type !== 'XMP ');
+  const vp8x = chunks.find((c) => c.type === 'VP8X');
+  if (vp8x) {
+    vp8x.data = Buffer.from(vp8x.data);
+    vp8x.data[0] &= ~(0x08 | 0x04); // flags "tem EXIF" e "tem XMP"
+  }
+  const body = Buffer.concat([Buffer.from('WEBP', 'ascii'), ...chunks.map((c) => chunk(c.type, c.data))]);
+  const riff = Buffer.alloc(8);
+  riff.write('RIFF', 0, 'ascii');
+  riff.writeUInt32LE(body.length, 4);
+  return Buffer.concat([riff, body]);
+}

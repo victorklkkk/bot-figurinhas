@@ -1,26 +1,35 @@
 // Conversões com ffmpeg: imagem/vídeo -> WebP de figurinha e áudio -> OGG Opus.
 import { execFile } from 'node:child_process';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, stat, writeFile } from 'node:fs/promises';
 import { config } from './config.js';
 import { ffmpegLimiter } from './limiter.js';
 
 const SIZE = 512;
 
 /**
- * Escada de redução da figurinha animada, da mais bonita para a mais leve: [fps, qualidade].
- * Sempre começa em 15 fps / q75. Se passar do limite: primeiro baixa os quadros por segundo (15 -> 12 -> 10),
- * depois a qualidade (70 -> 60 -> 50, nunca menos que 50). Só se nem assim couber é que o trecho é encurtado
- * (e a escada recomeça do topo para o trecho menor). Assim a duração inteira é preservada sempre que possível.
+ * Escada da figurinha animada, da mais bonita para a mais leve, sempre com a duração inteira:
+ * fps 15 -> 12 -> 10 -> 8, qualidade 75 -> 35, e denoise leve (hqdn3d) a partir do 2º degrau (o ruído do
+ * sensor do celular pesa muito no WebP). Só se nem o último degrau couber é que o trecho é encurtado, com
+ * busca binária pela maior duração que cabe. No máximo MAX_WEBP_ATTEMPTS conversões no total.
+ *
+ * ratio = tamanho esperado em relação ao 1º degrau (medido em vídeo de celular com ruído, 10s, 720x1280).
+ * Serve para pular direto para o primeiro degrau que deve caber, sem gastar conversões que já se sabe
+ * que não vão caber.
  */
 export const WEBP_LADDER = [
-  [15, 75],
-  [12, 75],
-  [10, 75],
-  [10, 70],
-  [10, 60],
-  [10, 50]
+  { fps: 15, quality: 75, denoise: false, ratio: 1 },
+  { fps: 12, quality: 70, denoise: true, ratio: 0.77 },
+  { fps: 10, quality: 60, denoise: true, ratio: 0.59 },
+  { fps: 10, quality: 50, denoise: true, ratio: 0.53 },
+  { fps: 8, quality: 50, denoise: true, ratio: 0.42 },
+  { fps: 8, quality: 35, denoise: true, ratio: 0.33 }
 ];
-export const MIN_ANIMATED_QUALITY = 50;
+export const MIN_ANIMATED_QUALITY = 35;
+export const MIN_ANIMATED_FPS = 8;
+/** Máximo de conversões ffmpeg por figurinha animada (escada + busca binária). */
+export const MAX_WEBP_ATTEMPTS = 8;
+/** Denoise leve: só tira o chiado, sem borrar (padrão do hqdn3d é 4:3:6:4.5). */
+export const DENOISE_FILTER = 'hqdn3d=2:1.5:4:3';
 export const ANIMATED_COMPRESSION_LEVEL = config.webpCompressionLevel;
 
 /** Qualidade da figurinha estática: 90; só desce se passar do limite (muito raro em 512x512). */
@@ -135,7 +144,8 @@ export function describeAudio(info) {
  * crop    = redimensiona ANTES de cortar (sem perder nitidez) e corta o centro em 512x512 (!figq / !figsomq).
  * stretch = só redimensiona para 512x512 (usado quando já é quadrado ou quase, até NEAR_SQUARE_PERCENT).
  */
-export function squareFilter(mode, fps) {
+export function squareFilter(mode, fps, { denoise = false } = {}) {
+  if (denoise) return denoisedFilter(mode, fps);
   const parts = [];
   if (fps) parts.push(`fps=${fps}`);
   if (mode === 'stretch') {
@@ -146,6 +156,30 @@ export function squareFilter(mode, fps) {
     parts.push(
       'format=rgba',
       `scale=${SIZE}:${SIZE}:force_original_aspect_ratio=decrease:flags=lanczos`,
+      `pad=${SIZE}:${SIZE}:(ow-iw)/2:(oh-ih)/2:color=black@0`,
+      'setsar=1'
+    );
+  }
+  return parts.join(',');
+}
+
+/**
+ * Mesmo enquadramento, com denoise leve depois de reduzir (mais barato em 512 px). O hqdn3d trabalha em YUV
+ * e perderia a transparência: por isso só é usado em vídeo (que não tem transparência), e o format=rgba
+ * vem depois dele (as bordas do "fit" continuam transparentes).
+ */
+function denoisedFilter(mode, fps) {
+  const parts = [];
+  if (fps) parts.push(`fps=${fps}`);
+  if (mode === 'stretch') {
+    parts.push(`scale=${SIZE}:${SIZE}:flags=lanczos`, DENOISE_FILTER, 'format=rgba', 'setsar=1');
+  } else if (mode === 'crop') {
+    parts.push(`scale=${SIZE}:${SIZE}:force_original_aspect_ratio=increase:flags=lanczos`, `crop=${SIZE}:${SIZE}`, DENOISE_FILTER, 'format=rgba', 'setsar=1');
+  } else {
+    parts.push(
+      `scale=${SIZE}:${SIZE}:force_original_aspect_ratio=decrease:flags=lanczos`,
+      DENOISE_FILTER,
+      'format=rgba',
       `pad=${SIZE}:${SIZE}:(ow-iw)/2:(oh-ih)/2:color=black@0`,
       'setsar=1'
     );
@@ -175,67 +209,105 @@ export async function toStaticWebp(input, output, { mode = 'fit', maxBytes = con
   throw new Error('A imagem ficou pesada demais mesmo com qualidade baixa');
 }
 
-/** Próxima duração ao encurtar: só o necessário para caber (proporcional ao excesso), sempre pelo menos 10% menor. */
-export function shorterDuration(duration, size, maxBytes) {
-  const ratio = Math.min(0.9, (maxBytes / size) * 0.95);
-  return Math.floor(duration * ratio * 10) / 10;
-}
-
 /**
- * Do topo ao fim da escada (15 fps/q75 -> 10 fps/q50) o arquivo cai para 40-52% do tamanho (medido em vídeo
- * simples e em vídeo cheio de detalhe). Se a primeira tentativa passar de 3x o limite (33%), nem o último degrau
- * salva: pula direto para ele, sem gastar 4 conversões que já se sabe que não vão caber.
+ * Margem do primeiro chute da busca binária (8% abaixo da estimativa, para o 1º chute já caber).
+ * Para escolher o degrau não há margem: pula para o primeiro cuja estimativa cabe e, se errar, desce um.
  */
-export const HOPELESS_RATIO = 0.33;
+const ESTIMATE_MARGIN = 0.92;
+/** A busca binária para quando o intervalo entre "cabe" e "não cabe" fica menor que isto (segundos). */
+const SEARCH_PRECISION = 0.3;
+const round1 = (n) => Math.floor(n * 10) / 10;
 
 /**
  * Vídeo/GIF/figurinha animada -> figurinha animada (libwebp_anim, loop infinito) que caiba em maxBytes.
- * 1) Desce a escada: fps (15 -> 12 -> 10), depois qualidade (70 -> 60 -> 50), com a duração inteira.
- * 2) Só se nem 10 fps / q50 couber, encurta o trecho, ficando em 10 fps / q50 (a maior duração que cabe).
+ * 1) Converte no 1º degrau (15 fps / q75) com a duração inteira. Coube: pronto.
+ * 2) Pela medida do 1º, pula para o primeiro degrau que deve caber e desce até o último (8 fps / q35 + denoise),
+ *    sempre com a duração inteira.
+ * 3) Nem o último coube: busca binária pela MAIOR duração que cabe, no último degrau.
+ * No máximo MAX_WEBP_ATTEMPTS conversões. denoise: false para fontes com transparência (figurinha/GIF animado).
  */
-export async function toAnimatedWebp(input, output, { mode = 'fit', start = 0, seconds, maxBytes, minSeconds = 2, log = () => {} }) {
+export async function toAnimatedWebp(input, output, {
+  mode = 'fit', start = 0, seconds, maxBytes, minSeconds = 2, denoise = true, maxAttempts = MAX_WEBP_ATTEMPTS, log = () => {}
+}) {
   await assertUsableFile(input);
-  const encode = async (duration, fps, quality) => {
+  let attempts = 0;
+  const encode = async (duration, step) => {
+    attempts++;
+    const useDenoise = denoise && step.denoise;
     await run(config.ffmpeg, [
       '-y', '-v', 'error',
       ...seekArgs(start),
       '-i', input,
       '-t', duration.toFixed(2),
-      '-vf', squareFilter(mode, fps),
-      '-c:v', 'libwebp_anim', '-lossless', '0', '-q:v', String(quality),
+      '-vf', squareFilter(mode, step.fps, { denoise: useDenoise }),
+      '-c:v', 'libwebp_anim', '-lossless', '0', '-q:v', String(step.quality),
       '-compression_level', String(ANIMATED_COMPRESSION_LEVEL),
       '-loop', '0',
       '-an',
       output
     ], 300_000);
     const { size } = await stat(output);
-    log(`webp ${(size / 1024).toFixed(0)} KB (${duration.toFixed(1)}s, ${fps} fps, q${quality})${size <= maxBytes ? ' ok' : ''}`);
+    log(`webp ${(size / 1024).toFixed(0)} KB (${duration.toFixed(1)}s, ${step.fps} fps, q${step.quality}${useDenoise ? ', denoise' : ''})${size <= maxBytes ? ' ok' : ''}`);
     return size;
   };
-  const done = async (duration, fps, quality) => ({ buffer: await readFile(output), seconds: duration, fps, quality });
+  const result = async (duration, step, buffer) => ({
+    buffer: buffer || (await readFile(output)), seconds: duration, fps: step.fps, quality: step.quality,
+    denoise: denoise && step.denoise, attempts
+  });
 
-  // 1) Escada com a duração inteira.
-  let duration = seconds;
-  let size = 0;
-  for (let i = 0; i < WEBP_LADDER.length; i++) {
-    const [fps, quality] = WEBP_LADDER[i];
-    size = await encode(duration, fps, quality);
-    if (size <= maxBytes) return done(duration, fps, quality);
-    if (i === 0 && size * HOPELESS_RATIO > maxBytes && WEBP_LADDER.length > 1) {
-      log(`passou de 3x o limite (${(size / 1024).toFixed(0)} KB): indo direto para o último degrau`);
-      i = WEBP_LADDER.length - 2; // o próximo passo do for é o último degrau
+  const full = seconds;
+  const floor = WEBP_LADDER.at(-1);
+
+  // 1) Degrau mais bonito, duração inteira.
+  const firstSize = await encode(full, WEBP_LADDER[0]);
+  if (firstSize <= maxBytes) return result(full, WEBP_LADDER[0]);
+
+  // 2) Pula para o primeiro degrau que a estimativa diz que cabe e desce a partir dele.
+  let floorSize = 0; // tamanho medido do último degrau com a duração inteira (0 = não medido)
+  let next = WEBP_LADDER.findIndex((step, i) => i > 0 && firstSize * step.ratio <= maxBytes);
+  if (next === -1) {
+    log(`nem 8 fps / q35 deve caber (1º degrau: ${(firstSize / 1024).toFixed(0)} KB): vou encurtar`);
+  } else {
+    if (next > 1) log(`pulando para ${WEBP_LADDER[next].fps} fps / q${WEBP_LADDER[next].quality} (estimativa)`);
+    for (; next < WEBP_LADDER.length && attempts < maxAttempts; next++) {
+      const size = await encode(full, WEBP_LADDER[next]);
+      if (size <= maxBytes) return result(full, WEBP_LADDER[next]);
+      if (next === WEBP_LADDER.length - 1) floorSize = size;
     }
   }
 
-  // 2) Último caso: encurta, mantendo o último degrau.
-  const [fps, quality] = WEBP_LADDER.at(-1);
-  for (;;) {
-    const next = shorterDuration(duration, size, maxBytes);
-    if (next < minSeconds) break;
-    log(`não coube nem em ${fps} fps / q${quality}: encurtando para ${next.toFixed(1)}s`);
-    duration = next;
-    size = await encode(duration, fps, quality);
-    if (size <= maxBytes) return done(duration, fps, quality);
+  // 3) Busca binária pela maior duração que cabe, no último degrau.
+  // hi = duração que NÃO cabe (a inteira); lo = a maior que coube até agora.
+  let hi = full;
+  let hiSize = floorSize || firstSize * floor.ratio; // medido, ou estimado pelo 1º degrau
+  let best = null;
+  while (attempts < maxAttempts) {
+    let guess;
+    if (!best) {
+      // Ainda nada coube: estimativa proporcional (o peso cresce mais ou menos junto com a duração), com margem.
+      guess = round1(hi * (maxBytes / hiSize) * ESTIMATE_MARGIN);
+    } else {
+      if (hi - best.seconds <= SEARCH_PRECISION) break;
+      guess = round1((best.seconds + hi) / 2);
+      if (guess <= best.seconds) break;
+    }
+    if (guess < minSeconds) {
+      if (best || minSeconds > hi) break;
+      guess = minSeconds; // última chance: o mínimo permitido
+    }
+    log(`buscando a maior duração que cabe: testando ${guess.toFixed(1)}s`);
+    const size = await encode(guess, floor);
+    if (size <= maxBytes) {
+      best = { seconds: guess, buffer: await readFile(output) };
+    } else {
+      hi = guess;
+      hiSize = size;
+      if (guess <= minSeconds) break;
+    }
+  }
+  if (best) {
+    await writeFile(output, best.buffer); // a última conversão pode ter sido uma que não coube
+    return result(best.seconds, floor, best.buffer);
   }
   throw new Error('Não consegui deixar a figurinha leve o bastante. Tente um vídeo mais curto.');
 }

@@ -13,7 +13,7 @@
     "add": "node src/cli.js add",
     "list": "node src/cli.js list",
     "remove": "node src/cli.js remove",
-    "test": "LOG_QUIET=true LOG_DIR=test/.logs SESSIONS_DIR=test/.sessions PID_FILE=test/.bot.pid REPLY_DELAY_MIN_MS=0 REPLY_DELAY_MAX_MS=0 node --test --test-concurrency=1 test/",
+    "test": "LOG_QUIET=true LOG_DIR=test/.logs SESSIONS_DIR=test/.sessions PID_FILE=test/.bot.pid DATA_DIR=test/.data PACK_EDITOR=0 UPDATE_CHECK=false REPLY_DELAY_MIN_MS=0 REPLY_DELAY_MAX_MS=0 node --test --test-concurrency=1 test/",
     "logs": "tail -n 80 -f logs/bot.log"
   },
   "dependencies": {

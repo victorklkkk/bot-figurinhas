@@ -12,25 +12,35 @@
 
 BOT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 SAIDA_LOG="$BOT_DIR/logs/terminal.log"
+LINHA='--------------------------------'
 
-# ---------- cores e desenho ----------
+# ---------- cores e desenho (sem emoji: só texto) ----------
 
 if [ -t 1 ]; then
   R=$'\e[0m'; N=$'\e[1m'; F=$'\e[2m'
-  VERDE=$'\e[32m'; VERM=$'\e[31m'; AMAR=$'\e[33m'; AZUL=$'\e[36m'; ROXO=$'\e[35m'
+  VERDE=$'\e[32m'; VERM=$'\e[31m'; AMAR=$'\e[33m'; AZUL=$'\e[36m'
 else
-  R=; N=; F=; VERDE=; VERM=; AMAR=; AZUL=; ROXO=
+  R=; N=; F=; VERDE=; VERM=; AMAR=; AZUL=
 fi
 
-ok()    { printf '  %s✔%s %s\n' "$VERDE" "$R" "$*"; }
-erro()  { printf '  %s✖%s %s\n' "$VERM" "$R" "$*"; }
-aviso() { printf '  %s!%s %s\n' "$AMAR" "$R" "$*"; }
-passo() { printf '  %s›%s %s\n' "$AZUL" "$R" "$*"; }
+ok()    { printf '  %s[ok]%s %s\n' "$VERDE" "$R" "$*"; }
+erro()  { printf '  %s[erro]%s %s\n' "$VERM" "$R" "$*"; }
+aviso() { printf '  %s[!]%s %s\n' "$AMAR" "$R" "$*"; }
+passo() { printf '  %s-%s %s\n' "$AZUL" "$R" "$*"; }
 texto() { printf '  %s\n' "$*"; }
+linha() { printf '  %s%s%s\n' "$F" "$LINHA" "$R"; }
 
 titulo() {
-  printf '\n  %s%s%s\n' "$N$ROXO" "$1" "$R"
-  printf '  %s──────────────────────────────%s\n\n' "$F" "$R"
+  printf '\n  %s%s%s\n' "$N" "$1" "$R"
+  linha
+  echo
+}
+
+# "Bot ...... LIGADO": rótulo e valor em colunas, como o menu do WhatsApp.
+campo() {
+  local rotulo="$1" valor="$2" pontos
+  pontos=$(printf '%*s' $((9 - ${#rotulo})) '' | tr ' ' '.')
+  printf '  %s %s%s%s %s\n' "$rotulo" "$F" "$pontos" "$R" "$valor"
 }
 
 pausa() {
@@ -95,12 +105,32 @@ tempo_rodando() {
 
 estado_whatsapp() {
   case "$ESTADO" in
-    conectada)    printf '%sconectado%s' "$VERDE" "$R" ;;
-    conectando|reconectando) printf '%sconectando…%s' "$AMAR" "$R" ;;
-    caída)        printf '%scaiu%s' "$VERM" "$R" ;;
-    desconectada) printf '%sdesconectado pelo WhatsApp%s' "$VERM" "$R" ;;
-    *)            printf '%sesperando%s' "$AMAR" "$R" ;;
+    conectada)    printf '%sCONECTADO%s' "$VERDE" "$R" ;;
+    conectando|reconectando) printf '%sCONECTANDO%s' "$AMAR" "$R" ;;
+    caída)        printf '%sCAIU%s' "$VERM" "$R" ;;
+    desconectada) printf '%sDESCONECTADO PELO WHATSAPP%s' "$VERM" "$R" ;;
+    *)            printf '%sESPERANDO%s' "$AMAR" "$R" ;;
   esac
+}
+
+# Tem versão nova no GitHub? Usa o que o último "git fetch" trouxe (o bot confere a cada 6 h e o
+# painel confere em segundo plano ao abrir). Nunca trava o menu esperando a internet.
+atualizacao_disponivel() {
+  [ -d "$BOT_DIR/.git" ] || return 1
+  local n
+  n=$(git -C "$BOT_DIR" rev-list --count 'HEAD..@{upstream}' 2>/dev/null)
+  [ "${n:-0}" -gt 0 ] 2>/dev/null
+}
+
+buscar_atualizacao_em_segundo_plano() {
+  [ -d "$BOT_DIR/.git" ] || return
+  (timeout 20 git -C "$BOT_DIR" fetch --quiet >/dev/null 2>&1 &)
+}
+
+# Editor de pacotes (PACK_EDITOR=1) com figurinhas salvas e ainda não publicadas?
+pacotes_nao_publicados() {
+  grep -qE '^PACK_EDITOR="?1"?\s*$' "$BOT_DIR/.env" 2>/dev/null || return 1
+  [ -n "$(git -C "$BOT_DIR" status --porcelain --untracked-files=all -- packs/ 2>/dev/null)" ]
 }
 
 wake_lock()   { [ "${PAINEL_TESTE:-}" = 1 ] && return; command -v termux-wake-lock >/dev/null && termux-wake-lock 2>/dev/null; }
@@ -108,7 +138,7 @@ wake_unlock() { [ "${PAINEL_TESTE:-}" = 1 ] && return; command -v termux-wake-un
 
 # ---------- ações ----------
 
-ligar_bot() { # $1 = "quieto" para não fazer perguntas (usado pelo Atualizar)
+ligar_bot() {
   local pid i
   pid=$(pid_do_bot)
   if [ -n "$pid" ]; then
@@ -117,7 +147,7 @@ ligar_bot() { # $1 = "quieto" para não fazer perguntas (usado pelo Atualizar)
   fi
   if [ "$PAREADO" != 1 ] && [ "${PAINEL_TESTE:-}" != 1 ]; then
     aviso "Nenhum número conectado ainda."
-    texto "Use a opção ${N}1${R} primeiro para conectar seu WhatsApp."
+    texto "Use a opção ${N}[1]${R} primeiro para conectar seu WhatsApp."
     return 1
   fi
 
@@ -148,11 +178,11 @@ ligar_bot() { # $1 = "quieto" para não fazer perguntas (usado pelo Atualizar)
     [ -n "$pid" ] && break
   done
   # Confere se ele continuou vivo (se a trava foi recusada ou deu erro ao abrir, ele sai logo).
-  [ -n "$pid" ] && sleep 1 && pid=$(pid_do_bot)
+  [ -n "$pid" ] && sleep 1.5 && pid=$(pid_do_bot)
 
   if [ -n "$pid" ]; then
     echo
-    ok "${N}Bot ligado!${R}"
+    ok "${N}Bot ligado.${R}"
     texto "Pode fechar o painel ou o Termux: ele continua rodando."
     texto "${F}Não toque em \"Exit\" na notificação do Termux: isso desliga tudo.${R}"
     return 0
@@ -191,10 +221,10 @@ desligar_bot() {
 }
 
 conectar_numero() {
-  titulo "Conectar meu número"
+  titulo "CONECTAR MEU NÚMERO"
   if [ "$PAREADO" = 1 ]; then
     ok "Este celular já tem um número conectado: ${N}${NUMERO}${R}"
-    texto "Para trocar de número, use a opção ${N}7${R} (desconectar) primeiro."
+    texto "Para trocar de número, use a opção ${N}[7]${R} (desconectar) primeiro."
     return
   fi
 
@@ -202,7 +232,7 @@ conectar_numero() {
   texto "Ele vale por uns 3 minutos, então deixe o WhatsApp pronto:"
   echo
   texto "  1. Abra o ${N}WhatsApp${R}"
-  texto "  2. Toque em ${N}⋮${R} (três pontinhos) > ${N}Dispositivos conectados${R}"
+  texto "  2. Toque nos três pontinhos > ${N}Dispositivos conectados${R}"
   texto "  3. ${N}Conectar dispositivo${R}"
   texto "  4. Embaixo da câmera, toque em"
   texto "     ${N}Conectar com número de telefone${R}"
@@ -243,7 +273,7 @@ conectar_numero() {
   carregar_info
   echo
   if [ "$rc" -eq 0 ] && [ "$PAREADO" = 1 ]; then
-    ok "${N}Número conectado!${R}"
+    ok "${N}Número conectado.${R}"
     if [ -z "$(pid_do_bot)" ]; then
       echo
       pergunta "Quer ligar o bot agora?" s && { echo; ligar_bot; }
@@ -252,45 +282,49 @@ conectar_numero() {
     texto "Para usar: no WhatsApp, abra a conversa com ${N}você mesmo${R}"
     texto "(procure seu nome nas conversas) e mande ${N}!menu${R}"
   else
-    erro "Não conectou. Escolha a opção 1 de novo para pegar outro código."
+    erro "Não conectou. Escolha a opção [1] de novo para pegar outro código."
   fi
 }
 
 mostrar_status() {
-  titulo "Status"
+  titulo "STATUS"
   local pid
   pid=$(pid_do_bot)
   if [ -n "$pid" ]; then
-    printf '  Bot:       %s● ligado%s há %s\n' "$VERDE" "$R" "$(tempo_legivel "$(tempo_rodando "$pid")")"
+    campo "Bot" "${VERDE}LIGADO${R} há $(tempo_legivel "$(tempo_rodando "$pid")")"
   else
-    printf '  Bot:       %s○ desligado%s\n' "$VERM" "$R"
+    campo "Bot" "${VERM}DESLIGADO${R}"
   fi
   if [ "$PAREADO" = 1 ]; then
-    printf '  Número:    %s\n' "$NUMERO"
+    campo "Número" "$NUMERO"
     if [ -n "$pid" ]; then
-      printf '  WhatsApp:  %s' "$(estado_whatsapp)"
-      [ -n "$DESDE_S" ] && printf ' %s(há %s)%s' "$F" "$(tempo_legivel "$DESDE_S")" "$R"
-      echo
-      [ -n "$MOTIVO" ] && [ "$ESTADO" != conectada ] && printf '  Motivo:    %s\n' "$MOTIVO"
+      local extra=''
+      [ -n "$DESDE_S" ] && extra=" ${F}(há $(tempo_legivel "$DESDE_S"))${R}"
+      campo "WhatsApp" "$(estado_whatsapp)$extra"
+      [ -n "$MOTIVO" ] && [ "$ESTADO" != conectada ] && campo "Motivo" "$MOTIVO"
     fi
   else
-    printf '  Número:    %snenhum conectado%s (opção 1)\n' "$AMAR" "$R"
+    campo "Número" "${AMAR}nenhum${R} (opção [1])"
+  fi
+  if [ -d "$BOT_DIR/.git" ]; then
+    campo "Versão" "$(git -C "$BOT_DIR" log -1 --format='%h de %cd' --date=format:'%d/%m/%Y' 2>/dev/null)"
   fi
 
   echo
   if [ "$ESTADO" = desconectada ] && [ "$PAREADO" = 1 ]; then
-    aviso "O WhatsApp desconectou este aparelho. Use a 7 e depois a 1."
+    aviso "O WhatsApp desconectou este aparelho. Use a [7] e depois a [1]."
   elif [ "$ESTADO" = caída ] && [ -n "$pid" ]; then
-    aviso "A conexão caiu. Tente desligar (3) e ligar (2) o bot."
+    aviso "A conexão caiu. Tente desligar [3] e ligar [2] o bot."
   elif [ -z "$pid" ] && [ "$PAREADO" = 1 ]; then
-    texto "Para ligar, use a opção ${N}2${R}."
+    texto "Para ligar, use a opção ${N}[2]${R}."
   fi
+  atualizacao_disponivel && aviso "Tem versão nova: use a opção ${N}[6]${R}."
 }
 
 ver_erros() {
-  titulo "Últimas 30 linhas do log"
+  titulo "ÚLTIMAS 30 LINHAS DO LOG"
   if [ ! -s "$LOGFILE" ]; then
-    texto "Ainda não tem nada no log. Ligue o bot (opção 2) primeiro."
+    texto "Ainda não tem nada no log. Ligue o bot (opção [2]) primeiro."
     if [ -s "$SAIDA_LOG" ]; then
       echo; texto "Saída do terminal:"; echo
       tail -n 15 "$SAIDA_LOG" | sed 's/^/    /'
@@ -300,20 +334,65 @@ ver_erros() {
   # Linhas de erro em vermelho, quedas em amarelo.
   tail -n 30 "$LOGFILE" | while IFS= read -r l; do
     case "${l,,}" in
-      *erro*|*falh*|*error*|*fatal*|*✖*) printf '  %s%s%s\n' "$VERM" "$l" "$R" ;;
-      *caiu*|*desconect*|*reconect*)    printf '  %s%s%s\n' "$AMAR" "$l" "$R" ;;
-      *)                                printf '  %s\n' "$l" ;;
+      *erro*|*falh*|*error*|*fatal*) printf '  %s%s%s\n' "$VERM" "$l" "$R" ;;
+      *caiu*|*desconect*|*reconect*) printf '  %s%s%s\n' "$AMAR" "$l" "$R" ;;
+      *)                             printf '  %s\n' "$l" ;;
     esac
   done
 }
 
+# Confere se a versão baixada abre: sintaxe de todos os arquivos do bot.
+conferir_versao() {
+  local f
+  for f in "$BOT_DIR"/src/*.js; do
+    node --check "$f" >/dev/null 2>&1 || { erro "Arquivo com problema na versão nova: $(basename "$f")"; return 1; }
+  done
+}
+
+# Volta para o commit $1, reinstala as peças e religa o bot se ele estava ligado ($2 = PID antigo).
+voltar_versao() {
+  local antigo="$1" estava="$2"
+  echo
+  aviso "A atualização falhou. Voltando para a versão anterior..."
+  desligar_bot >/dev/null 2>&1
+  git -C "$BOT_DIR" reset --hard --quiet "$antigo" &&
+    (cd "$BOT_DIR" && npm install --omit=dev --no-audit --no-fund --loglevel=error >/dev/null 2>&1)
+  if [ "$(git -C "$BOT_DIR" rev-parse HEAD 2>/dev/null)" = "$antigo" ]; then
+    ok "Voltei para a versão anterior ($(git -C "$BOT_DIR" rev-parse --short HEAD))."
+  else
+    erro "Não consegui voltar sozinho. Rode o instalador de novo."
+  fi
+  if [ -n "$estava" ]; then
+    carregar_info
+    ligar_bot
+  fi
+}
+
 atualizar_bot() {
-  titulo "Atualizar o bot"
+  titulo "ATUALIZAR O BOT"
   if [ ! -d "$BOT_DIR/.git" ]; then
     erro "Esta pasta não veio do instalador (sem git). Não dá para atualizar daqui."
     return
   fi
-  local estava rc
+  # Editor de pacotes: o "voltar versão" (git reset) apagaria figurinhas salvas e não publicadas.
+  if pacotes_nao_publicados; then
+    aviso "Tem figurinhas salvas com !salvar que ainda não foram publicadas."
+    texto "Rode o ${N}publicar-packs.sh${R} antes de atualizar."
+    return
+  fi
+
+  passo "Procurando versão nova..."
+  if ! timeout 60 git -C "$BOT_DIR" fetch --quiet 2>/dev/null; then
+    erro "Não consegui falar com o GitHub. Confira a internet e tente de novo."
+    return
+  fi
+  if ! atualizacao_disponivel; then
+    ok "Você já está na versão mais nova."
+    return
+  fi
+
+  local antigo estava novo rc=0
+  antigo=$(git -C "$BOT_DIR" rev-parse HEAD)
   estava=$(pid_do_bot)
   if [ -n "$estava" ]; then
     passo "Desligando o bot para atualizar (liga de novo no final)..."
@@ -325,36 +404,41 @@ atualizar_bot() {
     # Algum arquivo do bot foi mexido aqui no celular: guarda a mudança (git stash) e tenta de novo.
     aviso "Tem arquivo mexido aqui. Guardando a mudança e tentando de novo..."
     git -C "$BOT_DIR" stash push --quiet -m "painel: antes de atualizar $(date +%F_%H%M)" &&
-      git -C "$BOT_DIR" pull --ff-only --quiet
+      git -C "$BOT_DIR" pull --ff-only --quiet 2>/dev/null || rc=1
   fi
-  rc=$?
   if [ "$rc" -eq 0 ]; then
     passo "Instalando o que mudou (npm install)..."
-    (cd "$BOT_DIR" && npm install --omit=dev --no-audit --no-fund --loglevel=error >/dev/null) || rc=$?
+    (cd "$BOT_DIR" && npm install --omit=dev --no-audit --no-fund --loglevel=error >/dev/null 2>&1) || rc=1
   fi
-
-  if [ "$rc" -eq 0 ]; then
-    ok "Atualizado! Versão: $(git -C "$BOT_DIR" log -1 --format='%h de %cd' --date=format:'%d/%m %H:%M')"
-  else
-    erro "Não consegui atualizar. Confira a internet e tente de novo."
-  fi
-  if [ -n "$estava" ]; then
+  [ "$rc" -eq 0 ] && { passo "Conferindo a versão nova..."; conferir_versao || rc=1; }
+  # Ligava antes: religa e confere se ficou de pé. Se não ficar, a versão nova é que tem problema.
+  if [ "$rc" -eq 0 ] && [ -n "$estava" ]; then
     echo
     carregar_info
-    ligar_bot quieto
+    ligar_bot || rc=1
   fi
+
+  if [ "$rc" -ne 0 ]; then
+    voltar_versao "$antigo" "$estava"
+    return
+  fi
+  novo=$(git -C "$BOT_DIR" rev-parse --short HEAD)
+  echo
+  ok "Atualizado: ${antigo:0:7} -> $novo ($(git -C "$BOT_DIR" log -1 --format='%cd' --date=format:'%d/%m %H:%M'))."
   # Recarrega o painel, que pode ter mudado na atualização.
-  [ "$rc" -eq 0 ] && { pausa; exec bash "$BOT_DIR/painel-bot.sh"; }
+  pausa
+  exec bash "$BOT_DIR/painel-bot.sh"
 }
 
 desconectar_numero() {
-  titulo "Desconectar meu número"
+  titulo "DESCONECTAR MEU NÚMERO"
   if [ "$TOTAL_SESSOES" = 0 ]; then
     texto "Nenhum número conectado. Nada a fazer."
     return
   fi
   if [ "$PAREADO" = 1 ]; then
-    texto "Número: ${N}${NUMERO}${R}"
+    campo "Número" "${N}${NUMERO}${R}"
+    echo
     texto "O bot para de responder nele e o aparelho some de"
     texto "\"Dispositivos conectados\" no WhatsApp."
   else
@@ -370,7 +454,7 @@ desconectar_numero() {
   local rc=$?
   trap 'sair_ctrl_c' INT
   if [ "$rc" -ne 0 ]; then
-    erro "Não consegui desconectar. Veja os erros (opção 5)."
+    erro "Não consegui desconectar. Veja os erros (opção [5])."
     return
   fi
   # Sem número, o bot ligado não tem o que fazer: desliga.
@@ -378,28 +462,28 @@ desconectar_numero() {
   if [ "$TOTAL_SESSOES" = 0 ] && [ -n "$(pid_do_bot)" ]; then
     desligar_bot
   fi
-  ok "Pronto. Para conectar de novo, use a opção 1."
+  ok "Pronto. Para conectar de novo, use a opção [1]."
 }
 
 # ---------- menu ----------
 
 cabecalho() {
   clear 2>/dev/null || printf '\n\n'
-  local pid linha
+  local pid
   pid=$(pid_do_bot)
-  printf '\n  %s╭──────────────────────────────╮%s\n' "$ROXO" "$R"
-  printf '  %s│%s   %sBOT DE FIGURINHAS%s          %s│%s\n' "$ROXO" "$R" "$N" "$R" "$ROXO" "$R"
-  printf '  %s╰──────────────────────────────╯%s\n' "$ROXO" "$R"
+  printf '\n  %sBOT DE FIGURINHAS%s\n' "$N" "$R"
+  linha
   if [ -n "$pid" ]; then
-    linha="${VERDE}● ligado${R} ${F}há $(tempo_legivel "$(tempo_rodando "$pid")")${R}"
+    campo "Bot" "${VERDE}LIGADO${R} há $(tempo_legivel "$(tempo_rodando "$pid")")"
   else
-    linha="${VERM}○ desligado${R}"
+    campo "Bot" "${VERM}DESLIGADO${R}"
   fi
-  if [ "$PAREADO" = 1 ]; then linha="$linha ${F}·${R} $NUMERO"; else linha="$linha ${F}· sem número${R}"; fi
-  printf '  %s\n\n' "$linha"
+  if [ "$PAREADO" = 1 ]; then campo "Número" "$NUMERO"; else campo "Número" "${F}nenhum${R}"; fi
+  atualizacao_disponivel && printf '  %sATUALIZAÇÃO DISPONÍVEL%s %s(opção [6])%s\n' "$N$AMAR" "$R" "$F" "$R"
+  linha
 }
 
-item() { printf '   %s%s%s  %s\n' "$N$AZUL" "$1" "$R" "$2"; }
+item() { printf '  %s[%s]%s %s\n' "$N$AZUL" "$1" "$R" "$2"; }
 
 menu() {
   cabecalho
@@ -411,15 +495,15 @@ menu() {
   item 6 "Atualizar o bot"
   item 7 "Desconectar meu número"
   item 0 "Sair"
-  echo
+  linha
 }
 
 sair() {
   echo
   if [ -n "$(pid_do_bot)" ]; then
-    texto "Até mais! O bot ${VERDE}continua ligado${R} em segundo plano."
+    texto "Até mais. O bot ${VERDE}continua ligado${R} em segundo plano."
   else
-    texto "Até mais! (o bot está desligado)"
+    texto "Até mais. (o bot está desligado)"
   fi
   texto "${F}Para voltar ao painel, digite: bot${R}"
   echo
@@ -438,6 +522,7 @@ main() {
     exit 1
   fi
   trap 'sair_ctrl_c' INT
+  [ "${PAINEL_TESTE:-}" = 1 ] || buscar_atualizacao_em_segundo_plano
 
   local opcao
   while true; do
@@ -449,8 +534,8 @@ main() {
     echo
     case "$opcao" in
       1) conectar_numero; pausa ;;
-      2) titulo "Ligar o bot"; ligar_bot; pausa ;;
-      3) titulo "Desligar o bot"; desligar_bot; pausa ;;
+      2) titulo "LIGAR O BOT"; ligar_bot; pausa ;;
+      3) titulo "DESLIGAR O BOT"; desligar_bot; pausa ;;
       4) mostrar_status; pausa ;;
       5) ver_erros; pausa ;;
       6) atualizar_bot; pausa ;;

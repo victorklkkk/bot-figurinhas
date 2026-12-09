@@ -35,6 +35,9 @@ export const config = Object.freeze({
   // Figurinha animada comum: duração máxima e peso máximo do WebP.
   stickerMaxSeconds: num(env.STICKER_MAX_SECONDS, 10),
   stickerMaxBytes: num(env.STICKER_MAX_KB, 500) * 1024,
+  // Alvo da figurinha animada comum (a busca procura a maior duração que cabe nisto). Um pouco abaixo do
+  // máximo para sobrar espaço para o EXIF (nome do pacote/autor).
+  stickerTargetBytes: Math.min(num(env.STICKER_TARGET_KB, 490), num(env.STICKER_MAX_KB, 500) - 2) * 1024,
   // Esforço de compressão do WebP animado (0-6). 6 pesa ~1% menos que 5, mas no celular é ~25x mais lento
   // (minutos por figurinha). 5 é o melhor equilíbrio.
   webpCompressionLevel: /^[0-6]$/.test(String(env.WEBP_COMPRESSION_LEVEL ?? '').trim()) ? Number(env.WEBP_COMPRESSION_LEVEL) : 5,
@@ -68,6 +71,26 @@ export const config = Object.freeze({
   backupDir: path.join(ROOT, 'backup-antes-sessoes'),
   // Trava de instância única: um processo só abre todas as sessões.
   pidFile: path.resolve(ROOT, env.PID_FILE || 'bot.pid'),
+
+  // Pacotes prontos (!pack): lidos do GitHub (raw), com cache local revalidado a cada PACKS_CACHE_HOURS.
+  packsUrl: env.PACKS_URL || 'https://raw.githubusercontent.com/victorklkkk/bot-figurinhas/main/packs',
+  packsDir: path.join(ROOT, 'packs'),
+  dataDir: path.resolve(ROOT, env.DATA_DIR || 'data'),
+  packsCacheDir: path.resolve(ROOT, env.DATA_DIR || 'data', 'packs-cache'),
+  packsCacheMs: num(env.PACKS_CACHE_HOURS, 1) * 60 * 60 * 1000,
+  packMaxStickers: Math.min(num(env.PACK_MAX_STICKERS, 15), 15),
+  packCooldownSeconds: num(env.PACK_COOLDOWN_SECONDS, 120),
+  packDelayMinMs: nonNegative(env.PACK_DELAY_MIN_MS, 2000),
+  packDelayMaxMs: nonNegative(env.PACK_DELAY_MAX_MS, 4000),
+  // Editor de pacotes (!salvar grava em packs/ e o !pack lê a pasta local). Só no celular do dono do repo.
+  packEditor: bool(env.PACK_EDITOR, false),
+
+  // Aviso de atualização: confere o GitHub ao ligar e a cada UPDATE_CHECK_HOURS. O aviso vai só para a
+  // sessão dona (UPDATE_NOTIFY_SESSION; sem isso: a única sessão, ou LEGACY_SESSION_NAME se houver várias).
+  updateCheck: bool(env.UPDATE_CHECK, true),
+  updateCheckMs: num(env.UPDATE_CHECK_HOURS, 6) * 60 * 60 * 1000,
+  updateNotifySession: env.UPDATE_NOTIFY_SESSION || '',
+  updateBranch: env.UPDATE_BRANCH || 'main',
 
   // Anti-ban: espera aleatória antes de cada mensagem que o bot manda (ms).
   replyDelayMinMs: nonNegative(env.REPLY_DELAY_MIN_MS, 1000),

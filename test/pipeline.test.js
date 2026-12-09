@@ -2,15 +2,15 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHmac, randomBytes } from 'node:crypto';
 import { proto } from '@whiskeysockets/baileys';
 import { buildStickerExif, injectExif, isAnimatedWebp } from '../src/exif.js';
 import {
-  checkStickerAudio, FfmpegError, frameMode, HOPELESS_RATIO, isNearSquare, MediaFileError, probe, shorterDuration, SilentAudioError, squareFilter, stickerToPng,
-  toAnimatedWebp, toStaticWebp, toStickerAudio, WEBP_LADDER
+  checkStickerAudio, FfmpegError, frameMode, isNearSquare, MAX_WEBP_ATTEMPTS, MediaFileError, MIN_ANIMATED_FPS, MIN_ANIMATED_QUALITY, probe, SilentAudioError,
+  squareFilter, stickerToPng, toAnimatedWebp, toStaticWebp, toStickerAudio, WEBP_LADDER
 } from '../src/media.js';
 import { buildSoundStickerMessage, readSoundSticker, soundStickerAudio, streamingSidecar } from '../src/soundsticker.js';
 import { parseOptions } from '../src/bot.js';
@@ -227,59 +227,65 @@ test('vídeo quase quadrado vira 512x512 inteiro: sem borda e sem cortar a image
   assert.ok(b > 150 && r < 80 && g < 80, 'centro azul');
 });
 
-test('escada: começa em 15 fps / q75; quando não cabe baixa fps (15->12->10), depois qualidade, e só então encurta', async () => {
+test('escada: 15 fps / q75 com a duração inteira; se não cabe, pula para o degrau estimado, sempre com o vídeo todo', async () => {
   const short = path.join(dir, 'curto.mp4');
   ff('-f', 'lavfi', '-i', 'testsrc=s=720x720:r=30:d=6', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', short);
   const ok = await toAnimatedWebp(short, path.join(dir, 'curto.webp'), { mode: 'stretch', seconds: 6, maxBytes: 900 * 1024 });
-  assert.deepEqual([ok.fps, ok.quality, ok.seconds], [15, 75, 6], 'manteve qualidade máxima e o vídeo todo');
+  assert.deepEqual([ok.fps, ok.quality, ok.seconds, ok.attempts], [15, 75, 6, 1], 'qualidade máxima, vídeo todo, 1 conversão');
 
-  // Limite um pouco menor: o primeiro corte é nos quadros por segundo, mantendo q75 e a duração inteira.
+  // Limite um pouco menor: desce a escada mantendo a duração inteira.
   const steps = [];
   const tight = await toAnimatedWebp(short, path.join(dir, 'apertado.webp'), {
-    mode: 'stretch', seconds: 6, maxBytes: Math.floor(ok.buffer.length * 0.93), log: (l) => steps.push(l)
+    mode: 'stretch', seconds: 6, maxBytes: Math.floor(ok.buffer.length * 0.85), log: (l) => steps.push(l)
   });
-  assert.ok(tight.buffer.length <= ok.buffer.length * 0.93);
-  assert.equal(tight.quality, 75, 'qualidade mantida');
-  assert.ok(tight.fps < 15, `fps ${tight.fps}`);
+  assert.ok(tight.buffer.length <= ok.buffer.length * 0.85);
   assert.equal(tight.seconds, 6, 'duração mantida');
-  assert.match(steps[0], /15 fps, q75/);
-  assert.match(steps[1], /12 fps, q75/);
+  assert.ok(tight.fps < 15 || tight.quality < 75);
+  assert.match(steps[0], /6\.0s, 15 fps, q75\)/);
+  assert.ok(steps.every((l) => !/encurt|buscando/.test(l)), 'não encurtou');
+});
 
-  // Limite que exige encurtar: testa os degraus (até q50) com a duração inteira e só então encurta, ficando em 10 fps / q50.
-  // Vídeo cheio de detalhe (testsrc2): mede quanto 4s pesam no último degrau e pede um limite 10% abaixo disso.
-  const busy = path.join(dir, 'video.mp4');
-  const probeSteps = [];
-  await toAnimatedWebp(busy, path.join(dir, 'medida.webp'), { seconds: 4, minSeconds: 99, maxBytes: 1, log: (l) => probeSteps.push(l) }).catch(() => {});
-  const firstBytes = Number(probeSteps[0].match(/webp (\d+) KB/)[1]) * 1024;
-  const lastBytes = Number(probeSteps.find((l) => /4\.0s, 10 fps, q50/.test(l)).match(/webp (\d+) KB/)[1]) * 1024;
-  const limit = Math.floor(lastBytes * 0.9);
-  assert.ok(limit > firstBytes * HOPELESS_RATIO, 'limite não cai no pulo de 3x');
-  const steps2 = [];
-  const tiny = await toAnimatedWebp(busy, path.join(dir, 'minusculo.webp'), {
-    seconds: 4, minSeconds: 1, maxBytes: limit, log: (l) => steps2.push(l)
-  });
-  const firstCut = steps2.findIndex((l) => /encurtando/.test(l));
-  assert.equal(firstCut, WEBP_LADDER.length, 'só encurta depois de testar os 6 degraus');
-  assert.match(steps2[firstCut - 1], /4\.0s, 10 fps, q50/);
-  assert.deepEqual([tiny.fps, tiny.quality], [10, 50], 'encurtado fica no último degrau');
-  assert.ok(tiny.seconds < 4 && tiny.seconds >= 3, `encurtou só o necessário: ${tiny.seconds}s`);
-  assert.ok(steps2.every((l) => !/q(4\d|3\d|2\d)\b/.test(l)), 'nunca abaixo de q50');
+test('vídeo pesado: só encurta depois do último degrau (8 fps / q35 + denoise), com busca binária e no máximo 8 conversões', async () => {
+  const busy = path.join(dir, 'video.mp4'); // testsrc2 cheio de detalhe
+  // Peso de 4s no último degrau, medido direto no ffmpeg com o mesmo filtro.
+  const medida = path.join(dir, 'piso.webp');
+  ff('-i', busy, '-t', '4', '-vf', squareFilter('fit', MIN_ANIMATED_FPS, { denoise: true }), '-c:v', 'libwebp_anim', '-lossless', '0',
+    '-q:v', String(MIN_ANIMATED_QUALITY), '-compression_level', '5', '-loop', '0', '-an', medida);
+  const floorBytes = statSync(medida).size;
+  const limit = Math.floor(floorBytes * 0.6);
 
-  // Muito acima do limite (>2,5x): pula direto do primeiro para o último degrau.
-  const steps3 = [];
-  await toAnimatedWebp(short, path.join(dir, 'pulo.webp'), {
-    mode: 'stretch', seconds: 6, minSeconds: 0.5, maxBytes: Math.floor(ok.buffer.length * 0.15), log: (l) => steps3.push(l)
-  });
-  assert.match(steps3[0], /15 fps, q75/);
-  assert.match(steps3[1], /direto para o último degrau/);
-  assert.match(steps3[2], /6\.0s, 10 fps, q50/);
+  const steps = [];
+  const out = await toAnimatedWebp(busy, path.join(dir, 'busca.webp'), { seconds: 4, minSeconds: 1, maxBytes: limit, log: (l) => steps.push(l) });
+  const encodes = steps.filter((l) => /^webp /.test(l));
+  assert.ok(out.buffer.length <= limit, 'coube');
+  assert.ok(encodes.length <= MAX_WEBP_ATTEMPTS && out.attempts === encodes.length, `${encodes.length} conversões`);
+  assert.deepEqual([out.fps, out.quality, out.denoise], [MIN_ANIMATED_FPS, MIN_ANIMATED_QUALITY, true], 'encurtado fica no último degrau');
+  assert.ok(steps.some((l) => /buscando a maior duração/.test(l)), 'usou a busca');
+  // Busca pela MAIOR duração: o peso é ~proporcional, então com 60% do limite cabe perto de 60% do tempo.
+  assert.ok(out.seconds >= 4 * 0.45 && out.seconds < 4, `duração ${out.seconds}s`);
+  // Toda tentativa que coube e é maior que o resultado não existe (o resultado é a maior que coube).
+  const fits = encodes.filter((l) => / ok$/.test(l)).map((l) => Number(l.match(/\((\d+\.\d)s/)[1]));
+  assert.equal(Math.max(...fits), out.seconds);
+  assert.equal(statSync(path.join(dir, 'busca.webp')).size, out.buffer.length, 'o arquivo final é o que coube, não a última tentativa');
+  assert.ok(steps.every((l) => !/q(3[0-4]|[12]\d)\b/.test(l) && !/ [1-7] fps/.test(l)), 'nunca abaixo de q35 / 8 fps');
 });
 
 test('ladder e limites seguem o combinado', () => {
-  assert.deepEqual(WEBP_LADDER.map(([f]) => f), [15, 12, 10, 10, 10, 10]);
-  assert.deepEqual(WEBP_LADDER.map(([, q]) => q), [75, 75, 75, 70, 60, 50]);
-  assert.equal(Math.min(...WEBP_LADDER.map(([, q]) => q)), 50);
-  assert.ok(shorterDuration(10, 600 * 1024, 500 * 1024) <= 9, 'encurta pelo menos 10%');
+  assert.deepEqual(WEBP_LADDER.map((s) => s.fps), [15, 12, 10, 10, 8, 8]);
+  assert.deepEqual(WEBP_LADDER.map((s) => s.quality), [75, 70, 60, 50, 50, 35]);
+  assert.equal(WEBP_LADDER[0].denoise, false, 'o degrau mais bonito não mexe na imagem');
+  assert.ok(WEBP_LADDER.slice(1).every((s) => s.denoise), 'denoise do 2º degrau em diante');
+  assert.equal(MIN_ANIMATED_QUALITY, 35);
+  assert.equal(MIN_ANIMATED_FPS, 8);
+  assert.equal(MAX_WEBP_ATTEMPTS, 8);
+});
+
+test('denoise: hqdn3d leve antes do format=rgba (bordas continuam transparentes); sem denoise, filtro de antes', () => {
+  const fit = squareFilter('fit', 8, { denoise: true });
+  assert.match(fit, /hqdn3d=2:1\.5:4:3,format=rgba,pad=/);
+  assert.match(squareFilter('crop', 8, { denoise: true }), /crop=512:512,hqdn3d=[^,]+,format=rgba/);
+  assert.match(squareFilter('stretch', 8, { denoise: true }), /scale=512:512:flags=lanczos,hqdn3d/);
+  assert.ok(!squareFilter('fit', 8).includes('hqdn3d'));
 });
 
 test('contain usa o filtro pedido; corte redimensiona antes de cortar', () => {

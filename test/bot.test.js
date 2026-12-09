@@ -63,7 +63,7 @@ function fakeSocket() {
 
 /** Bot cujo "download" lê arquivos locais em vez do servidor do WhatsApp. */
 function makeBot(files, options = {}, packFile = path.join(dir, `packs-${Math.random().toString(36).slice(2)}.json`)) {
-  const bot = new StickerBot({ name: 'teste', packFile, tmpDir: path.join(dir, 'tmp'), maxJobsPerMinute: 6, replyDelay: [0, 0], ...options });
+  const bot = new StickerBot({ name: 'teste', packFile, tmpDir: path.join(dir, 'tmp'), maxJobsPerMinute: 6, replyDelay: [0, 0], packEditor: false, ...options });
   bot.fetched = [];
   bot.fetch = async (media, workDir, name) => {
     bot.fetched.push(media.node.url);
@@ -326,10 +326,10 @@ test('!figsomq manda figurinha com som cortada', async () => {
   assert.deepEqual(sock.reactions, ['⏳', '✅']);
 });
 
-test('!pack Nome | Autor muda o EXIF das próximas figurinhas e fica salvo', async () => {
+test('!nome Pacote | Autor muda o EXIF das próximas figurinhas e fica salvo', async () => {
   const packFile = path.join(dir, 'packs-salvo.json');
   const { bot, sock } = makeBot({ img: path.join(dir, 'larga.jpg') }, {}, packFile);
-  await bot.handle(self('P1', { conversation: '!pack Meus Memes | Victor' }));
+  await bot.handle(self('P1', { conversation: '!nome Meus Memes | Victor' }));
   assert.match(sock.sent.at(-1).text, /Meus Memes.*Victor/);
   await bot.handle(self('P2', imageMsg('!fig')));
   await waitIdle(bot);
@@ -340,9 +340,10 @@ test('!pack Nome | Autor muda o EXIF das próximas figurinhas e fica salvo', asy
 
   // Outro bot (reinício) lê o mesmo arquivo.
   const again = makeBot({}, {}, packFile);
-  await again.bot.handle(self('P3', { conversation: '!pack' }));
+  await again.bot.handle(self('P3', { conversation: '!nome' }));
   assert.match(again.sock.sent.at(-1).text, /Meus Memes/);
-  await again.bot.handle(self('P4', { conversation: '!pack padrão' }));
+  assert.match(again.sock.sent.at(-1).text, /!nome Pacote \| Autor/);
+  await again.bot.handle(self('P4', { conversation: '!nome padrão' }));
   assert.match(again.sock.sent.at(-1).text, /Voltei ao padrão/);
 });
 

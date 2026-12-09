@@ -28,3 +28,7 @@ backup*/
 *.zip
 *.tar
 *.tar.gz
+
+# Pacotes: só index.json e as figurinhas entram (temporários do !salvar ficam fora)
+packs/**/*.tmp
+packs/*.tmp
